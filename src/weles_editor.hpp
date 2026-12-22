@@ -203,7 +203,7 @@ class Buffer : public QPlainTextEdit {
             const int last = foldedTo(line);
             const auto pendingIn = [&] {
                 const auto it = std::lower_bound(unsaved.lines.begin(), unsaved.lines.end(), line);
-                return it != unsaved.lines.end() && *it <= last;
+                return it != unsaved.lines.end() && *it <= qMax(line, last);
             };
             auto mark = git.value(line);
             for (int i = line + 1; i <= last && mark != 'M'; ++i)
