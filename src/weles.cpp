@@ -1544,6 +1544,7 @@ class Weles : public QMainWindow {
         title(b);
         showSymbol();
         showAuthor();
+        showFolds();
         auto c = b->textCursor();
         auto pos = QString("Ln %1, Col %2").arg(c.blockNumber() + 1).arg(c.positionInBlock() + 1);
         if (c.hasSelection())
@@ -3118,6 +3119,29 @@ class Weles : public QMainWindow {
         connect(process, &QProcess::errorOccurred, process, &QObject::deleteLater);
         process->start("git", {"-c", "core.fsmonitor=false", "cat-file", "--filters", "HEAD:./" + QFileInfo(b->path).fileName()});
     }
+    // ---- folding --------------------------------------------------------------------------------------------------
+    bool keepsFolds = true;
+    QToolButton *foldButton = new QToolButton;
+    void showFolds() {
+        const int n = current() ? current()->foldsShown() : 0;
+        foldButton->setText(QString("%1 folded").arg(n));
+        foldButton->setVisible(n > 0);
+    }
+    // They come back when the file is as it was: with another text the lines would be others.
+    void saveFolds(Buffer *b, const char *where = "folds/") {
+        if (!keepsFolds || b->path.isEmpty()) return;
+        QStringList lines;
+        for (const int n : b->foldedLines()) lines << QString::number(n);
+        if (lines.isEmpty()) return settings.remove(where + b->path);
+        settings.setValue(where + b->path, QStringList{weles::digest(b->bytes())} + lines);
+    }
+    void restoreFolds(Buffer *b, const char *where = "folds/") {
+        const auto kept = keepsFolds ? settings.value(where + b->path).toStringList() : QStringList();
+        if (kept.size() < 2 || kept.first() != weles::digest(b->bytes())) return;
+        QList<int> lines;
+        for (const auto &n : kept.mid(1)) lines << n.toInt();
+        b->foldLines(lines);
+    }
     // ---- who wrote the line ---------------------------------------------------------------------------------------
     // Off until asked for. The cursor's line is looked up in the last commit, one line at a time, and remembered.
     QAction *authorAction = nullptr;
@@ -4064,6 +4088,7 @@ class Weles : public QMainWindow {
             const auto c = t->textCursor();
             const int anchor = c.anchor(), position = c.position(), scroll = t->verticalScrollBar()->value(), index = there->indexOf(t);
             const bool shown = there->currentWidget() == t;
+            const auto shut = t->foldedLines();
             t->part();
             {
                 const QScopedValueRollback quiet(moving, true);
@@ -4072,6 +4097,8 @@ class Weles : public QMainWindow {
                 dropPage(there, t);
                 if (shown) there->setCurrentWidget(b);
             }
+            b->unfoldAll();
+            b->foldLines(shut);
             QTextCursor to(b->document());
             to.setPosition(anchor);
             to.setPosition(position, QTextCursor::KeepAnchor);
@@ -4090,6 +4117,7 @@ class Weles : public QMainWindow {
         if (!b->path.isEmpty()) {
             watcher.removePath(b->path);
             settings.setValue("cursor/" + b->path, b->textCursor().position());
+            saveFolds(b);
         }
         if (themeDocument(b)) previewLookTimer.start();
 #ifdef WELES_ZORIA
@@ -4210,6 +4238,7 @@ class Weles : public QMainWindow {
 #endif
             const QScopedValueRollback quiet(moving, true);
             addPage(to, there);
+            there->foldLines(b->foldedLines());
             there->setTextCursor([&] { auto c = QTextCursor(there->document()); c.setPosition(b->textCursor().position()); return c; }());
             title(first);
         }
@@ -4642,6 +4671,8 @@ class Weles : public QMainWindow {
                         activate(left);
                         left->setCurrentWidget(b);
                         splitEditor();
+                        current()->unfoldAll();
+                        restoreFolds(current(), "foldsBeside/");
                     } else if (left->count() > 1) moveAcross(b);
                 }
         if (!split()) return;
@@ -4660,6 +4691,8 @@ class Weles : public QMainWindow {
             if (!b->path.isEmpty() && !b->newPath) {
                 open << b->path;
                 settings.setValue("cursor/" + b->path, b->textCursor().position());
+                saveFolds(b);
+                if (b->twin) saveFolds(b->twin, "foldsBeside/");
             }
         settings.setValue("session/files", open);
         QStringList other;
@@ -5632,6 +5665,13 @@ class Weles : public QMainWindow {
             if (editTarget == b) stopEdit();
         };
         vi->flashing = [b](const std::function<void()> &change) { b->flashing(change); };
+        vi->fold = [this, b](char what) {
+            const bool shut = b->foldedTo(b->textCursor().blockNumber()) >= 0;
+            if (what == 'M') b->foldAll();
+            else if (what == 'R') b->unfoldAll();
+            else if (what == 'o' || (what == 'a' && shut)) b->unfoldHere();
+            else if (!b->foldHere()) message("Nothing to fold here");
+        };
         vi->shift = [b](bool in) { b->indentLines(in); };
         vi->search = [this](bool) { openFind(false); };
         vi->searchNext = [this](bool backward) {
@@ -5967,6 +6007,10 @@ class Weles : public QMainWindow {
             updatePreview();
         });
         menus["View"]->addSeparator();
+        command("View", "Fold", {K("Ctrl+Shift+[")}, [this] { onBuffer([this](Buffer *b) { if (!b->foldHere()) message("Nothing to fold here"); }); });
+        command("View", "Unfold", {K("Ctrl+Shift+]")}, [this] { onBuffer([this](Buffer *b) { if (!b->unfoldHere()) message("Nothing is folded here"); }); });
+        command("View", "Fold All", {K("Ctrl+K, Ctrl+0")}, [this] { onBuffer([this](Buffer *b) { if (!b->foldAll()) message("Nothing to fold in this file"); }); });
+        command("View", "Unfold All", {K("Ctrl+K, Ctrl+9")}, [this] { onBuffer([](Buffer *b) { b->unfoldAll(); }); });
         authorAction = toggle("View", "Line Author", {K("Ctrl+K, Ctrl+B")}, settings.value("lineAuthor", false).toBool(), [this](bool on) { switchAuthor(on); });
         command("View", "Commit of This Line…", {}, [this] { openAuthor(); });
         authorTimer.setSingleShot(true);
@@ -6414,11 +6458,11 @@ class Weles : public QMainWindow {
         statusBar()->addWidget(diagButton);
         statusBar()->addWidget(hints);
         hints->hide();
-        for (auto b : {serverButton, posButton, indentButton, eolButton, langButton, styleButton})
+        for (auto b : {foldButton, serverButton, posButton, indentButton, eolButton, langButton, styleButton})
             statusBar()->addPermanentWidget(b);
         statusBar()->addPermanentWidget(viLabel);   // permanent: a passing message does not cover the mode
         viLabel->hide();
-        for (auto b : {diagButton, branchButton, serverButton, langButton, indentButton, eolButton, posButton, styleButton}) {
+        for (auto b : {foldButton, diagButton, branchButton, serverButton, langButton, indentButton, eolButton, posButton, styleButton}) {
             b->setAutoRaise(true);
             b->setFocusPolicy(Qt::NoFocus);
         }
@@ -6435,6 +6479,9 @@ class Weles : public QMainWindow {
         connect(styleButton, &QToolButton::clicked, this, [this] { current() && current()->notes.size() ? showPanel(0) : pickConvention(); });
         connect(langButton, &QToolButton::clicked, this, [this] { pickLanguage(); });
         connect(indentButton, &QToolButton::clicked, this, [this] { pickIndent(); });
+        foldButton->setToolTip("Show every line");
+        foldButton->hide();
+        connect(foldButton, &QToolButton::clicked, this, [this] { onBuffer([](Buffer *b) { b->unfoldAll(); }); });
         connect(posButton, &QToolButton::clicked, this, [this] { palette->open(":"); });
         connect(eolButton, &QToolButton::clicked, this, [this] { toggleLineEnds(); });
     }
@@ -6483,6 +6530,7 @@ public:
             refresh();
             if (b->cursors() == 2) message("Esc keeps the first cursor");
         };
+        b->foldsChanged = [this, b] { if (b == current()) showFolds(); };
         b->unsavedChanged = [this, b] { if (b == current()) { showUnsaved(); showAuthor(); } };
         b->noteClicked = [this] { openAuthor(); };
         connect(b, &Buffer::cursorPositionChanged, this, [this, b] {
@@ -6603,6 +6651,7 @@ public:
                 b->setTextCursor(c);
                 QTimer::singleShot(0, b, [b] { b->centerCursor(); });
             }
+            restoreFolds(b);
             if (!creating) {
                 remember(path);
                 watch(path);

@@ -1134,6 +1134,313 @@ struct IntegrationTest {
     }
 
     // ---- many cursors ------------------------------------------------------------------------------------------------
+    static void folding(const QTemporaryDir &tmp) {
+        const QDir dir(QFileInfo(tmp.path()).canonicalFilePath() + "/folds");
+        QDir().mkpath(dir.path());
+        const auto put = [&](const char *name, const QByteArray &text) {
+            QFile f(dir.filePath(name));
+            check(f.open(QIODevice::WriteOnly) && f.write(text) == text.size(), name);
+            return f.fileName();
+        };
+        const QByteArray code = "int\nadd(int a, int b)\n{\n\tint t = a;\n\tif (t < b) {\n\t\tt = 0;\n\t} else {\n\t\tt = 1;\n\t}\n\treturn t;\n}\n\nint\nmain(void)\n{\n\tadd(1, 2);\n\treturn 0;\n}\n";
+        const auto c = put("a.c", code), py = put("b.py", "def f(a):\n    if a:\n        x()\n\n    return {\n        1: 2,\n    }\n\nclass A:\n    pass\n"), other = put("c.txt", "c\n");
+        {
+        Weles win;
+        win.resize(1200, 700);
+        win.show();
+        check(QTest::qWaitForWindowActive(&win), "window");
+        auto b = win.openFile(c);
+        const auto hidden = [](Buffer *v) {   // the lines not shown, counted from one
+            QStringList out;
+            for (auto x = v->document()->begin(); x.isValid(); x = x.next()) if (!x.isVisible()) out << QString::number(x.blockNumber() + 1);
+            return out.join(' ');
+        };
+        const auto is = [&](const QString &want, const char *what) { check(hidden(b) == want, qPrintable(QString("%1: %2").arg(what, hidden(b)))); };
+        const auto at = [&](int line, int column = 0) {
+            QTextCursor k(b->document());
+            k.setPosition(b->document()->findBlockByNumber(line - 1).position() + column);
+            b->setTextCursor(k);
+        };
+        const auto line = [&] { return b->textCursor().blockNumber() + 1; };
+        const auto run = [&](const char *name) { auto a = win.commandNamed(name); check(a, name); a->trigger(); };
+        const auto fresh = [&] {
+            if (b->toPlainText() != QString(code)) b->setPlainText(code);
+            b->unfoldAll();
+            at(1);
+        };
+        // where blocks are
+        const auto region = [&](Buffer *v, int n) { const auto q = v->regionAt(v->document()->findBlockByNumber(n - 1)); return q.last < 0 ? 0 : (q.last + 1) * (q.tail ? 1 : -1); };
+        check(region(b, 3) == 11 && region(b, 5) == -6 && region(b, 7) == 9 && region(b, 15) == 18 && !region(b, 1) && !region(b, 4), "blocks by brackets");
+        auto v = win.openFile(py);
+        check(region(v, 1) == -7 && region(v, 2) == -3 && region(v, 5) == 7 && region(v, 9) == -10 && !region(v, 3) && !region(v, 4), "blocks by indentation");
+        win.openFile(c);
+
+        // the keys
+        at(6, 2);
+        QTest::keyClick(b, Qt::Key_BracketLeft, Qt::ControlModifier | Qt::ShiftModifier);
+        is("6", "the block one is in");
+        check(line() == 5 && b->textCursor().atBlockEnd() && win.foldButton->text() == "1 folded" && win.foldButton->isVisible(), "the cursor stays in sight");
+        QTest::keyClick(b, Qt::Key_BracketLeft, Qt::ControlModifier | Qt::ShiftModifier);
+        is("4 5 6 7 8 9 10 11", "then the one around it");
+        check(line() == 3 && win.foldButton->text() == "1 folded", "one mark in sight");
+        const int lines = b->document()->lineCount();
+        check(lines == b->blockCount() - 8, qPrintable(QString("the scroll bar knows: %1").arg(lines)));
+        QTest::keyClick(b, Qt::Key_BracketRight, Qt::ControlModifier | Qt::ShiftModifier);
+        is("6", "open again, with what was folded inside");
+        run("Unfold All");
+        is("", "all of it");
+        check(!win.foldButton->isVisible(), "nothing to say");
+        at(2);
+        run("Fold");
+        is("4 5 6 7 8 9 10 11", "from the line above the bracket");
+        run("Unfold");
+        is("", "and back from there");
+        run("Fold All");
+        is("4 5 6 7 8 9 10 11 16 17 18", "every block");
+        check(b->foldedLines().size() == 4 && win.foldButton->text() == "2 folded", "two in sight");
+        at(12);
+        run("Fold");
+        is("4 5 6 7 8 9 10 11 16 17 18", "nothing to fold on an empty line");
+
+        // moving
+        at(2, 3);
+        QTest::keyClick(b, Qt::Key_Down);
+        check(line() == 3, "down to the folded line");
+        QTest::keyClick(b, Qt::Key_Down);
+        check(line() == 12, "and over it");
+        QTest::keyClick(b, Qt::Key_Up);
+        check(line() == 3, "up");
+        QTest::keyClick(b, Qt::Key_End);
+        QTest::keyClick(b, Qt::Key_Right);
+        check(line() == 12 && b->textCursor().positionInBlock() == 0, "right goes over it");
+        QTest::keyClick(b, Qt::Key_Left);
+        check(line() == 3 && b->textCursor().atBlockEnd(), "left as well");
+        QTest::keyClick(b, Qt::Key_Down, Qt::ShiftModifier);
+        check(b->textCursor().hasSelection() && line() == 12, "selecting over it");
+        at(1);
+        QTest::keyClick(b, Qt::Key_PageDown);
+        QTest::keyClick(b, Qt::Key_PageUp);
+        is("4 5 6 7 8 9 10 11 16 17 18", "none of it opens a block");
+        at(2);
+        b->addOnLine(1);
+        b->addOnLine(1);
+        check(b->cursors() == 3 && b->more.last().blockNumber() == 11, "a cursor on the next line in sight");
+        b->oneCursor();
+
+        // what goes inside opens it
+        b->goToLine(7);
+        is("6 16 17 18", "a jump opens the blocks it goes into, no other");
+        run("Fold All");
+        win.openFind(false);
+        win.findBox->setText("return 0");
+        win.findNext(false);
+        is("4 5 6 7 8 9 10 11", "so does a match");
+        win.closeFind();
+        fresh();
+        run("Fold All");
+        at(3);
+        b->moveCursor(QTextCursor::Start);
+        b->moveCursor(QTextCursor::Down);
+        b->addEveryPlace();
+        is("4 5 6 7 8 9 10 11", "and a cursor put there");
+        b->oneCursor();
+
+        // writing around it
+        fresh();
+        b->foldLines({2});
+        at(1);
+        QTest::keyClicks(b, "x");
+        QTest::keyClick(b, Qt::Key_Return);
+        is("5 6 7 8 9 10 11 12", "a line above");
+        at(4, 0);
+        QTest::keyClick(b, Qt::Key_Return);
+        is("6 7 8 9 10 11 12 13", "the folded line moved down");
+        at(5, 1);
+        QTest::keyClicks(b, " //");
+        is("6 7 8 9 10 11 12 13", "words after the bracket");
+        QTest::keyClick(b, Qt::Key_Return);
+        is("", "Enter there writes inside");
+        fresh();
+        b->foldLines({2});
+        at(12);
+        QTest::keyClick(b, Qt::Key_Backspace);
+        is("", "Backspace into the last line");
+        fresh();
+        b->foldLines({2});
+        at(3, 1);
+        QTest::keyClick(b, Qt::Key_Delete);
+        is("", "Delete into the first");
+        fresh();
+        b->foldLines({2});
+        at(3);
+        b->deleteLines();
+        is("", "the line it stood under is gone");
+        check(b->toPlainText() == QString(code).replace("{\n\tint t", "\tint t"), "only that one");
+        QTest::keyClick(b, Qt::Key_Z, Qt::ControlModifier);
+        check(b->toPlainText() == QString(code), "undo");
+        is("", "and nothing hides again by itself");
+        fresh();
+        b->foldLines({2});
+        at(12);
+        b->moveLines(-1);
+        is("", "a line moved past it");
+        fresh();
+        b->foldLines({14});
+        at(4);
+        b->moveCursor(QTextCursor::EndOfBlock);
+        QTest::keyClicks(b, "/");
+        QTest::keyClicks(b, "*");
+        for (auto x = b->document()->begin(); x.isValid(); x = x.next())
+            check(x.isVisible() || (x.blockNumber() > 14 && x.blockNumber() < 18), "an open comment hides nothing more");
+        // whatever is written, a hidden line is one a fold holds, and the cursor is in sight
+        fresh();
+        std::mt19937 dice(11);
+        const auto roll = [&](int n) { return int(dice() % unsigned(n)); };
+        for (int i = 0; i < 2500; ++i) {
+            const int what = roll(9), n = b->document()->characterCount();
+            const int start = b->document()->findBlock(roll(n)).position();
+            QTextCursor e(b->document());
+            if (what == 0) b->undo();
+            else if (what == 1) b->redo();
+            else if (what == 2) b->foldAll();
+            else if (what == 3) b->foldLines({roll(b->blockCount())});
+            else if (what == 4) QTest::keyClick(b, QList<Qt::Key>{Qt::Key_Down, Qt::Key_Up, Qt::Key_Left, Qt::Key_Right, Qt::Key_Return, Qt::Key_Backspace}.at(roll(6)));
+            else if (what == 5) { e.setPosition(start); b->setTextCursor(e); }
+            else {
+                e.setPosition(what == 6 ? start : roll(n));
+                if (what == 7) e.setPosition(qMin(n - 1, e.position() + roll(9)), QTextCursor::KeepAnchor);
+                e.insertText(QStringList{"x", "", "{\n", "}\n", "\n", "\tif (a) {\n\t\tb;\n\t}\n", "\t", "(", "/*"}.at(roll(9)));
+            }
+            QSet<int> held;
+            for (const int h : b->foldedLines()) for (int k = h + 1; k <= b->foldedTo(h); ++k) held.insert(k);
+            int shown = 0;
+            for (auto x = b->document()->begin(); x.isValid(); x = x.next()) {
+                if (x.isVisible() == held.contains(x.blockNumber())) check(false, qPrintable(QString("a line hidden for no reason, step %1 (%2)").arg(i).arg(what)));
+                shown += x.isVisible();
+            }
+            if (!b->textCursor().block().isVisible()) check(false, qPrintable(QString("the cursor in sight, step %1 (%2)").arg(i).arg(what)));
+            if (b->document()->lineCount() != shown) check(false, qPrintable(QString("the scroll bar, step %1 (%2): %3, %4").arg(i).arg(what).arg(b->document()->lineCount()).arg(shown)));
+        }
+
+        // the mouse
+        fresh();
+        b->moveCursor(QTextCursor::Start);
+        QTest::qWait(30);
+        auto gutter = b->findChild<QWidget *>("gutter");
+        check(gutter, "the margin");
+        const auto middle = [&](int n) { return b->middleOf(n - 1); };
+        const QPoint arrow(gutter->width() - 9, middle(3));
+        QTest::mouseClick(gutter, Qt::LeftButton, {}, arrow);
+        is("4 5 6 7 8 9 10 11", "the arrow folds");
+        QTest::mouseClick(gutter, Qt::LeftButton, {}, arrow);
+        is("", "and opens");
+        QTest::mouseClick(gutter, Qt::LeftButton, {}, QPoint(gutter->width() - 9, middle(4)));
+        check(b->textCursor().hasSelection(), "a line without one is selected");
+        b->foldLines({2});
+        const auto chip = b->chipOf(b->document()->findBlockByNumber(2), 10);
+        check(chip.text == "⋯ 7 lines" && chip.tail == "}", qPrintable(chip.text + chip.tail));
+        QTest::mouseClick(b->viewport(), Qt::LeftButton, {}, chip.rect.center());
+        is("", "a click on the mark opens it");
+        b->foldLines({4});
+        check(b->chipOf(b->document()->findBlockByNumber(4), 5).text == "⋯ 1 line" && b->chipOf(b->document()->findBlockByNumber(4), 5).tail.isEmpty(), "else stays on a line of its own");
+        win.foldButton->click();
+        is("", "the status bar opens them all");
+        // wrapped lines
+        b->setWrap(true);
+        b->foldLines({2});
+        b->setWrap(false);
+        is("4 5 6 7 8 9 10 11", "wrapping keeps it");
+
+        // each side its own
+        win.splitEditor();
+        auto t = win.current();
+        check(hidden(t) == hidden(b), "the other side begins the same");
+        t->unfoldAll();
+        is("4 5 6 7 8 9 10 11", "and then is its own");
+        QTextCursor e(t->document());
+        e.setPosition(t->document()->findBlockByNumber(3).position());
+        e.insertText("\tint z;\n");
+        is("4 5 6 7 8 9 10 11 12", "written in sight there, still folded here");
+        check(b->toPlainText() == t->toPlainText(), "one text");
+        t->undo();
+        check(t->toPlainText() == QString(code), "back");
+        t->foldLines({14});
+        b->unfoldAll();
+        b->foldLines({2});
+        b->document()->setModified(false);
+
+        // Vi
+        win.closeTab(t);
+        fresh();
+        win.viAction->setChecked(true);
+        at(6);
+        b->setFocus();
+        QTest::keyClicks(b, "zc");
+        is("6", "zc");
+        QTest::keyClicks(b, "j");
+        check(line() == 7, "j goes over it");
+        QTest::keyClicks(b, "kza");
+        is("", "za");
+        QTest::keyClicks(b, "zM");
+        is("4 5 6 7 8 9 10 11 16 17 18", "zM");
+        at(1);
+        QTest::keyClicks(b, "3j");
+        check(line() == 12, "a folded block is one line");
+        QTest::keyClicks(b, "zR");
+        is("", "zR");
+        win.viAction->setChecked(false);
+
+        // kept with the file
+        b->foldLines({2});
+        win.openFile(other);
+        win.closeTab(b);
+        b = win.openFile(c);
+        is("4 5 6 7 8 9 10 11", "closed and opened again");
+        win.splitEditor();
+        win.current()->unfoldAll();
+        win.current()->foldLines({14});
+        win.saveSession();
+        for (auto x : win.buffers()) x->document()->setModified(false);
+        win.close();
+        }
+        {
+            Weles again;
+            again.resize(1200, 700);
+            again.show();
+            again.restoreSession();
+            Buffer *first = nullptr;
+            for (auto x : again.buffers()) if (x->path == c) first = x;
+            check(first && first->twin && first->foldedLines() == QList<int>{2} && first->twin->foldedLines() == QList<int>{14}, "both sides as they were");
+            settingsClean(again);
+            again.saveFolds(first);
+            put("a.c", "\n" + code);
+        }
+        Weles win;
+        win.resize(900, 600);
+        win.show();
+        auto b = win.openFile(c);
+        check(b->foldedLines().isEmpty(), "another text, no folds");
+        // a long file
+        QString big;
+        for (int i = 0; i < 4000; ++i) big += QString("int f%1(void)\n{\n\tif (a) {\n\t\tb();\n\t}\n}\n").arg(i);
+        b->setPlainText(big);
+        QElapsedTimer clock;
+        clock.start();
+        b->moveCursor(QTextCursor::Start);
+        for (int i = 0; i < 20; ++i) QTest::keyClicks(b, "x");
+        const auto plain = clock.restart();
+        b->foldAll();
+        const auto fold = clock.restart();
+        b->moveCursor(QTextCursor::Start);
+        for (int i = 0; i < 20; ++i) QTest::keyClicks(b, "x");
+        const auto typed = clock.restart();
+        b->unfoldAll();
+        qWarning() << "24000 lines: folded in" << fold << "ms, a letter" << typed / 20.0 << "ms (" << plain / 20.0 << "without folds), opened in" << clock.elapsed() << "ms";
+        check(b->foldedLines().isEmpty(), "open");
+        b->document()->setModified(false);
+        for (const char *key : {"folds", "foldsBeside"}) win.settings.remove(key);
+        win.close();
+    }
     static void lineAuthor(const QTemporaryDir &tmp) {
         // the line it was
         check(weles::lineBefore({}, 3) == 3 && weles::lineBefore({{2, 0, 2, 1}}, 2) == -1 && weles::lineBefore({{2, 0, 2, 1}}, 3) == 2, "a new line above");
@@ -1842,6 +2149,7 @@ int main(int argc, char **argv) {
         IntegrationTest::manyCursors();
         IntegrationTest::twoSides(tmp);
         IntegrationTest::lineAuthor(tmp);
+        IntegrationTest::folding(tmp);
         IntegrationTest::projectRules(tmp);
         IntegrationTest::folderReplace(tmp);
         IntegrationTest::committing(tmp);
