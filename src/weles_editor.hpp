@@ -497,14 +497,15 @@ class Buffer : public QPlainTextEdit {
         QTextCursor group(document());
         if (kind != Move) {
             // a word typed at every place is one step back, as it is with one cursor
-            if (kind != Other && kind == lastKind && lastRevision == document()->revision()) group.joinPreviousEditBlock();
-            else group.beginEditBlock();
+            joining = kind != Other && kind == lastKind && lastRevision == document()->revision();
+            joining ? group.joinPreviousEditBlock() : group.beginEditBlock();
         }
         keep([&] {   // the end of the block tells that the text's cursor moved
             for (int i = 0; i < all.size(); ++i) op(*all[i], i);
             if (kind != Move) group.endEditBlock();
             setTextCursor(main);
         });
+        joining = false;
         lastKind = kind;
         lastRevision = document()->revision();
         verticalScrollBar()->setValue(at);
@@ -764,6 +765,10 @@ class Buffer : public QPlainTextEdit {
         else if (popup->isVisible() && (e->key() == Qt::Key_Backspace || e->key() == Qt::Key_Delete ||
                                         e->key() == Qt::Key_Left || e->key() == Qt::Key_Right))
             refilter();
+    }
+    void focusInEvent(QFocusEvent *e) override {
+        QPlainTextEdit::focusInEvent(e);
+        if (focused) focused();
     }
     void focusOutEvent(QFocusEvent *e) override {
         if (e->reason() != Qt::PopupFocusReason)
@@ -1313,6 +1318,7 @@ public:
         }
         gutter.update();
         decorate();
+        told();
     }
     int errorCount(int severity) const {
         int n = 0;
@@ -1337,6 +1343,7 @@ public:
         hasHead = known;
         headLines = text;
         markGit();
+        told();
     }
     void markGit() {
         gitChanges = hasHead ? weles::hunks(headLines, lines()) : QList<weles::Hunk>();
@@ -1414,6 +1421,91 @@ public:
         flashFade.start();
     }
     const weles::LineChanges &lit() const { return flash; }
+    // ---- the same file twice --------------------------------------------------------------------------------------
+    // The second view is a Buffer with a text of its own that repeats every change made in the first, and the other way
+    // round. The file belongs to the first (`file()`): what is known of it, its undo steps, saving. Each has its own
+    // cursor, place and wrapping.
+    Buffer *of = nullptr, *twin = nullptr;
+    Buffer *file() { return of ? of : this; }
+    void beTwinOf(Buffer *first) {
+        of = first;
+        first->twin = this;
+        document()->setUndoRedoEnabled(false);
+        setPlainText(first->document()->toRawText());
+        take();
+        connect(first->document(), &QTextDocument::contentsChange, this, [this, first](int pos, int removed, int added) { repeat(first, this, pos, removed, added); });
+        connect(document(), &QTextDocument::contentsChange, first, [this, first](int pos, int removed, int added) { if (of) repeat(this, first, pos, removed, added); });
+        connect(first->document(), &QTextDocument::modificationChanged, this, [this](bool on) { document()->setModified(on); });
+    }
+    void part() {   // the first stays alone
+        if (!of) return;
+        disconnect(document(), nullptr, of, nullptr);
+        disconnect(of->document(), nullptr, this, nullptr);
+        of->twin = nullptr;
+        of = nullptr;
+    }
+    // what the first knows of the file
+    void take() {
+        const auto &o = *of;
+        const bool head = hasHead != o.hasHead || headLines != o.headLines;
+        const bool other = lang != o.lang || path != o.path || syntaxName != o.syntaxName;
+        path = o.path; lang = o.lang; syntaxName = o.syntaxName;
+        original = o.original; bom = o.bom; crlf = o.crlf; newPath = o.newPath;
+        useTabs = o.useTabs; indentWidth = o.indentWidth; tabWidth = o.tabWidth; ruler = o.ruler; project = o.project;
+        headLines = o.headLines; hasHead = o.hasHead; savedLines = o.savedLines;
+        document()->setModified(o.document()->isModified());
+        if (other) rehighlightDefinition();
+        showTabs();
+        if (reported != o.reported || notes != o.notes) {
+            reported = o.reported;
+            notes = o.notes;
+            mark();
+        }
+        head ? markUnsaved(), markGit() : markUnsaved();
+        viewport()->update();
+    }
+    void told() { if (twin) twin->take(); }
+    static void repeat(Buffer *from, Buffer *to, int pos, int removed, int added) {
+        if (from->repeating || (!removed && !added)) return;
+        const int length = from->document()->characterCount() - 1, was = to->document()->characterCount() - 1;
+        // the signal may count the end of the text, which is no character
+        int stop = qMin(pos + added, length), end = qMin(pos + removed, was);
+        if (was - (end - pos) + (stop - pos) != length) pos = 0, stop = length, end = was;
+        QTextCursor a(from->document()), b(to->document());
+        a.setPosition(pos);
+        a.setPosition(stop, QTextCursor::KeepAnchor);
+        b.setPosition(pos);
+        b.setPosition(end, QTextCursor::KeepAnchor);
+        auto text = a.selectedText();
+        const auto old = b.selectedText();
+        if (text == old) return;      // colours only
+        // only what differs, so the other view's cursors stay where they are
+        const int most = qMin(text.size(), old.size());
+        int head = 0, tail = 0;
+        while (head < most && text[head] == old[head]) ++head;
+        while (tail < most - head && text[text.size() - 1 - tail] == old[old.size() - 1 - tail]) ++tail;
+        b.setPosition(pos + head);
+        b.setPosition(end - tail, QTextCursor::KeepAnchor);
+        text = text.mid(head, text.size() - head - tail);
+        to->repeating = true;
+        if (from->joining) b.joinPreviousEditBlock();   // else as typed: letters in a row are one step
+        text.isEmpty() ? b.removeSelectedText() : b.insertText(text);
+        if (from->joining) b.endEditBlock();
+        to->repeating = false;
+        stop -= tail;
+        to->changedAt = stop;
+        if (from->of) from->document()->setModified(to->document()->isModified());
+    }
+    void step(bool back) {   // undo and redo are the file's
+        if (!of) return back ? QPlainTextEdit::undo() : QPlainTextEdit::redo();
+        changedAt = -1;
+        back ? of->document()->undo() : of->document()->redo();
+        if (changedAt < 0) return;
+        QTextCursor c(document());
+        c.setPosition(qMin(changedAt, document()->characterCount() - 1));
+        setTextCursor(c);
+        ensureCursorVisible();
+    }
     // the cursors stay at the places the change was made in
     void stepBack(const std::function<void()> &step) {
         if (more.isEmpty()) return step();
@@ -1426,14 +1518,15 @@ public:
         moreChanged();
     }
     void undo() {
-        flashing([this] { stepBack([this] { QPlainTextEdit::undo(); }); });
+        flashing([this] { stepBack([this] { step(true); }); });
         if (undone && !flash.isEmpty()) undone();
     }
-    void redo() { flashing([this] { stepBack([this] { QPlainTextEdit::redo(); }); }); }
+    void redo() { flashing([this] { stepBack([this] { step(false); }); }); }
     // the text as it is now is the one on disk
     void markSaved() {
         savedLines = lines();
         markUnsaved();
+        told();
     }
     void markUnsaved() {
         unsavedTimer.stop();
@@ -1466,7 +1559,7 @@ public:
                            : option.flags() & ~QTextOption::ShowTabsAndSpaces);
         document()->setDefaultTextOption(option);
     }
-    void refreshGutter() { gutter.update(); viewport()->update(); }
+    void refreshGutter() { gutter.update(); viewport()->update(); told(); }
 
     // ---- completion API -----------------------------------------------------------------------------------------
     int wordStart() const {
@@ -1496,7 +1589,7 @@ public:
     // ---- many cursors -------------------------------------------------------------------------------------------
     static constexpr int most = 2000;
     bool viKeys = false;                          // Vi mode has one cursor
-    std::function<void()> cursorsChanged;
+    std::function<void()> cursorsChanged, focused;
     QList<QTextCursor> more;                      // the cursors beside the text's own
     QList<QTextCursor> others;                    // the same text elsewhere in view, not taken
     int cursors() const { return int(more.size()) + 1; }
@@ -1581,6 +1674,9 @@ public:
     }
 private:
     QTextCursor latest;
+    bool repeating = false;   // this change came from the other view
+    bool joining = false;     // this one goes with the step before it
+    int changedAt = -1;       // where the last one that came ended
 public:
     bool completing() const { return popup->isVisible(); }
 
