@@ -1134,6 +1134,99 @@ struct IntegrationTest {
     }
 
     // ---- many cursors ------------------------------------------------------------------------------------------------
+    static void lineAuthor(const QTemporaryDir &tmp) {
+        // the line it was
+        check(weles::lineBefore({}, 3) == 3 && weles::lineBefore({{2, 0, 2, 1}}, 2) == -1 && weles::lineBefore({{2, 0, 2, 1}}, 3) == 2, "a new line above");
+        check(weles::lineBefore({{1, 2, 1, 0}}, 0) == 0 && weles::lineBefore({{1, 2, 1, 0}}, 1) == 3, "lines gone above");
+        check(weles::lineBefore({{1, 1, 1, 1}}, 1) == -1 && weles::lineBefore({{1, 1, 1, 1}}, 2) == 2, "a line changed");
+        const qint64 now = 1000000000;
+        const auto ago = [&](qint64 s) { return weles::howLongAgo(now - s, now); };
+        check(ago(5) == "just now" && ago(-50) == "just now" && ago(60) == "1 minute ago" && ago(7200) == "2 hours ago" && ago(86400 * 3) == "3 days ago" &&
+              ago(86400 * 20) == "2 weeks ago" && ago(86400 * 150) == "5 months ago" && ago(86400 * 800) == "2 years ago", "how long ago");
+        check(!weles::authoredFrom("") && !weles::authoredFrom(QByteArray(40, '0') + " 1 1 1\nauthor Not Committed Yet\n"), "no commit");
+
+        const auto dir = QFileInfo(tmp.path()).canonicalFilePath() + "/line authors";
+        QDir().mkpath(dir);
+        const auto write = [&](const QString &name, const QByteArray &text) { QFile f(dir + "/" + name); check(f.open(QIODevice::WriteOnly) && f.write(text) == text.size(), "write"); };
+        const auto commit = [&](const QString &who, const QString &say, const QString &at) {
+            git(dir, {"add", "."});
+            git(dir, {"-c", "user.name=" + who, "-c", "user.email=weles@example.invalid", "commit", "-qm", say, "--date", at});
+        };
+        git(dir, {"init", "-q", "-b", "main"});
+        git(dir, {"config", "commit.gpgsign", "false"});
+        write("żuraw 1.c", "one\ntwo\nthree\n");
+        write("b.txt", "b\n");
+        commit("Tomek", "First version", "2020-07-11T09:40:00");
+        write("żuraw 1.c", "one\n2\nthree\n");
+        commit("Ada Ł", "Say it <b>shorter</b>", "2021-12-19T14:02:00");
+        write("new.c", "x\n");
+
+        Weles win;
+        win.resize(1200, 700);
+        win.show();
+        check(QTest::qWaitForWindowActive(&win), "window");
+        auto b = win.openFile(dir + "/żuraw 1.c");
+        waitFor([&] { return b->headRead; }, "the last commit");
+        QTest::qWait(200);
+        check(b->note.isEmpty() && b->authored.isEmpty(), "nothing is asked until one wants it");
+        QTest::keyClick(b, Qt::Key_K, Qt::ControlModifier);
+        QTest::keyClick(b, Qt::Key_B, Qt::ControlModifier);
+        check(win.authorAction->isChecked(), "the keys");
+        waitFor([&] { return b->note.startsWith("Tomek, ") && b->note.endsWith(" years ago · First version"); }, "who wrote the first line");
+        QTest::keyClick(b, Qt::Key_Down);
+        waitFor([&] { return b->note.startsWith("Ada Ł, ") && b->note.endsWith(" · Say it <b>shorter</b>"); }, "the note follows the cursor");
+        // a line put in above moves the rest, and is nobody's yet
+        b->moveCursor(QTextCursor::Start);
+        QTest::keyClicks(b, "new");
+        QTest::keyClick(b, Qt::Key_Return);
+        QTest::keyClick(b, Qt::Key_Up);
+        waitFor([&] { return b->note == "Not committed yet" && !b->noteOpens; }, "a new line");
+        QTest::keyClick(b, Qt::Key_Down);
+        QTest::keyClick(b, Qt::Key_Down);
+        waitFor([&] { return b->note.startsWith("Ada Ł"); }, "the same line, one lower");
+        // the card
+        const auto r = b->noteRect();
+        check(r.width() > 80, "the note has room");
+        QTest::mouseClick(b->viewport(), Qt::LeftButton, {}, r.center());
+        waitFor([&] { return b->commitCard && b->commitCard->isVisible(); }, "a click opens the commit");
+        check(b->textCursor().blockNumber() == 2, "and leaves the cursor");
+        waitFor([&] { return b->commitCard->text().endsWith(" · 1 file changed"); }, "how much was in it");
+        check(b->commitCard->text().startsWith("Say it <b>shorter</b>\nAda Ł · 19 December 2021, 14:02\n"), qPrintable(b->commitCard->text()));
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Escape);
+        check(b->commitCard->isHidden() && b->hasFocus(), "Esc goes back to the text");
+        win.commandNamed("Commit of This Line…")->trigger();
+        check(b->commitCard->isVisible(), "by name as well");
+        b->commitCard->copy();
+        check(QApplication::clipboard()->text() == b->file()->authored.value(1).hash, "the hash");
+        b->commitCard->open();
+        auto diff = win.findChild<QPlainTextEdit *>("gitDiff");
+        check(diff, "the commit");
+        waitFor([&] { return diff->toPlainText().contains("+2") && diff->toPlainText().contains("shorter"); }, "what it changed");
+        diff->window()->close();
+        QTest::keyClick(b, Qt::Key_Down);
+        check(b->commitCard->isHidden(), "it goes with the cursor");
+        // the line after the last one has no author
+        b->moveCursor(QTextCursor::End);
+        QTest::qWait(200);
+        check(b->note.isEmpty(), "no line, no note");
+        // only the side being worked in has it
+        b->moveCursor(QTextCursor::Start);
+        b->moveCursor(QTextCursor::Down);
+        win.splitEditor();
+        auto t = win.current();
+        t->moveCursor(QTextCursor::Start);
+        t->moveCursor(QTextCursor::Down);
+        waitFor([&] { return t->note.startsWith("Tomek") && b->note.isEmpty(); }, "on one side");
+        win.closeTab(t);
+        // a file git does not have, and one outside
+        auto n = win.openFile(dir + "/new.c");
+        waitFor([&] { return n->note == "Not committed yet"; }, "a file not added");
+        win.commandNamed("Line Author")->trigger();
+        check(n->note.isEmpty(), "off again");
+        for (auto x : win.buffers()) x->document()->setModified(false);
+        win.settings.remove("lineAuthor");
+        win.close();
+    }
     static void twoSides(const QTemporaryDir &tmp) {
         const QDir dir(tmp.filePath("sides"));
         QDir().mkpath(dir.path());
@@ -1748,6 +1841,7 @@ int main(int argc, char **argv) {
         qputenv("GIT_CONFIG_VALUE_0", "true");
         IntegrationTest::manyCursors();
         IntegrationTest::twoSides(tmp);
+        IntegrationTest::lineAuthor(tmp);
         IntegrationTest::projectRules(tmp);
         IntegrationTest::folderReplace(tmp);
         IntegrationTest::committing(tmp);

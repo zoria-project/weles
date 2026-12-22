@@ -277,6 +277,7 @@ class Buffer : public QPlainTextEdit {
         QPainter p(viewport());
         paintFlash(p);
         paintCursors(p);
+        paintNote(p);
         if (!ghost.isEmpty()) {
             p.save();
             p.setPen(palette().color(QPalette::PlaceholderText));
@@ -324,6 +325,25 @@ class Buffer : public QPlainTextEdit {
                 p.drawLine(QLineF(x, geo.top(), x, geo.bottom()));
             }
         }
+    }
+
+    // ---- who wrote the line -------------------------------------------------------------------------------------
+    // after the end of the cursor's line, in the window's own type
+    void paintNote(QPainter &p) {
+        const auto r = noteRect();
+        if (r.isEmpty()) return;
+        p.save();
+        p.setFont(noteFont());
+        const auto base = palette().color(QPalette::Base), text = palette().color(QPalette::Text);
+        p.setPen(noteHeld ? text : weles::blend(base, text, 0.5));
+        p.drawText(r, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine, p.fontMetrics().elidedText(note, Qt::ElideRight, r.width()));
+        p.restore();
+    }
+    void holdNote(bool on) {
+        if (on == noteHeld) return;
+        noteHeld = on;
+        viewport()->setCursor(on ? Qt::PointingHandCursor : Qt::IBeamCursor);
+        viewport()->update();
     }
 
     // ---- typing -------------------------------------------------------------------------------------------------
@@ -775,8 +795,18 @@ class Buffer : public QPlainTextEdit {
             hidePopup();
         QPlainTextEdit::focusOutEvent(e);
     }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        QPlainTextEdit::mouseMoveEvent(e);
+        holdNote(noteClicked && noteOpens && !e->buttons() && noteRect().contains(e->pos()));
+    }
     void mousePressEvent(QMouseEvent *e) override {
         hidePopup();
+        if (e->button() == Qt::LeftButton && !e->modifiers() && noteClicked && noteOpens && noteRect().contains(e->pos())) {
+            holdNote(false);
+            noteClicked();
+            e->accept();
+            return;
+        }
         if (e->button() == Qt::LeftButton && e->modifiers() == Qt::AltModifier && !viKeys) {
             toggleCursor(cursorForPosition(e->pos()));
             e->accept();
@@ -794,6 +824,7 @@ class Buffer : public QPlainTextEdit {
         QPlainTextEdit::mousePressEvent(e);
     }
     bool viewportEvent(QEvent *e) override {
+        if (e->type() == QEvent::Leave) holdNote(false);
         if (e->type() == QEvent::ToolTip) {
             auto he = static_cast<QHelpEvent *>(e);
             auto c = cursorForPosition(he->pos());
@@ -1094,6 +1125,33 @@ public:
     QList<weles::Hunk> gitChanges;   // from the last commit to the text as it is now
     std::function<void(int)> changeClicked;
     weles::HunkCard *hunkCard = nullptr;
+    weles::CommitCard *commitCard = nullptr;
+    QString note;                          // who wrote the cursor's line
+    bool noteOpens = false, noteHeld = false, headRead = false;
+    std::function<void()> noteClicked;
+    QHash<int, weles::Authored> authored;  // line of the last commit's text → who wrote it, as far as it was asked
+    QRect noteRect() const {
+        if (note.isEmpty() || !ghost.isEmpty()) return {};
+        auto end = textCursor();
+        end.movePosition(QTextCursor::EndOfBlock);
+        const auto at = cursorRect(end);
+        const QFontMetrics fm(noteFont());
+        const int left = at.right() + 28, room = viewport()->width() - left - 8;
+        if (room < 80) return {};
+        return {left, at.top(), qMin(room, fm.horizontalAdvance(note) + 2), at.height()};
+    }
+    QFont noteFont() const {
+        auto f = QApplication::font();
+        f.setPixelSize(qMax(9, font().pixelSize() - 1));
+        return f;
+    }
+    void setNote(const QString &text, bool opens = false) {
+        if (note == text && noteOpens == opens) return;
+        note = text;
+        noteOpens = opens;
+        if (!opens) holdNote(false);
+        viewport()->update();
+    }
     QHash<int, QChar> git;   // line → 'A' added, 'M' modified, 'D' lines removed above
     QRegularExpression findPattern;
     std::function<void()> route, definition;
@@ -1165,6 +1223,7 @@ public:
             flash = {};
             viewport()->update();
         });
+        connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] { if (!note.isEmpty()) viewport()->update(); });
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             hidePopup();
             decorateTimer.start();
@@ -1341,7 +1400,9 @@ public:
     }
     void setHead(bool known, const QStringList &text = {}) {
         hasHead = known;
+        headRead = true;
         headLines = text;
+        authored.clear();
         markGit();
         told();
     }
@@ -1373,6 +1434,7 @@ public:
             connect(horizontalScrollBar(), &QScrollBar::valueChanged, hunkCard, &QWidget::hide);
         }
         const auto h = gitChanges[change];
+        if (commitCard) commitCard->hide();
         hunkCard->fill(headLines.mid(h.from, h.count), lines().mid(h.to, h.size), font(), tab());
         hunkCard->setFixedWidth(qBound(240, viewport()->width() - 40, 620));
         hunkCard->adjustSize();
@@ -1388,6 +1450,31 @@ public:
         hunkCard->raise();
         hunkCard->setFocus();
         return hunkCard;
+    }
+    weles::CommitCard *openCommitCard(const weles::Authored &a) {
+        if (!commitCard) {
+            commitCard = new weles::CommitCard(viewport());
+            commitCard->closed = [this] { setFocus(); };
+            connect(document(), &QTextDocument::contentsChanged, commitCard, &QWidget::hide);
+            connect(this, &QPlainTextEdit::cursorPositionChanged, commitCard, &QWidget::hide);
+            connect(verticalScrollBar(), &QScrollBar::valueChanged, commitCard, &QWidget::hide);
+            connect(horizontalScrollBar(), &QScrollBar::valueChanged, commitCard, &QWidget::hide);
+        }
+        if (hunkCard) hunkCard->hide();
+        commitCard->fill(a);
+        commitCard->setFixedWidth(qBound(220, viewport()->width() - 40, 420));
+        placeCommitCard();
+        commitCard->show();
+        commitCard->raise();
+        commitCard->setFocus();
+        return commitCard;
+    }
+    void placeCommitCard() {
+        commitCard->adjustSize();
+        const auto line = blockBoundingGeometry(textCursor().block()).translated(contentOffset());
+        int y = qRound(line.bottom()) + 3;
+        if (y + commitCard->height() > viewport()->height()) y = qMax(2, qRound(line.top()) - commitCard->height() - 3);
+        commitCard->move(8, y);
     }
     // the lines of one change as they were in the last commit
     void putBack(int change) {
