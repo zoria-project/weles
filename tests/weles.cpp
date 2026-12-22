@@ -1132,6 +1132,142 @@ struct IntegrationTest {
         b->document()->setModified(false);
     }
 
+    // ---- many cursors ------------------------------------------------------------------------------------------------
+    static void manyCursors() {
+        Weles win;
+        win.resize(1100, 760);
+        win.show();
+        check(QTest::qWaitForWindowActive(&win), "window");
+        auto b = win.openFile();
+        b->lang = "c";
+        const auto text = [&](const QString &t) { b->setPlainText(t); b->oneCursor(); b->setFocus(); };
+        const auto at = [&](int from, int to = -1) { QTextCursor c(b->document()); c.setPosition(from); if (to >= 0) c.setPosition(to, QTextCursor::KeepAnchor); b->setTextCursor(c); };
+        const auto is = [&](const QString &want, const char *what) { check(b->toPlainText() == want, qPrintable(QString("%1: %2").arg(what, b->toPlainText()))); };
+        const auto run = [&](const char *name) { auto a = win.commandNamed(name); check(a, name); a->trigger(); };
+        const QString code = "int total = a;\nif (total < subtotal)\n    total = 0;\nreturn total;";
+
+        text(code);
+        at(6);
+        run("Select Next Occurrence");
+        check(b->cursors() == 1 && b->textCursor().selectedText() == "total", "first the word");
+        run("Select Next Occurrence");
+        run("Select Next Occurrence");
+        check(b->cursors() == 3 && win.posButton->text() == "3 cursors", "then its next places, not a part of another word");
+        QTest::qWait(20);
+        check(b->others.size() == 1, "the one not taken is framed");
+        QTest::keyClicks(b, "sum");
+        is("int sum = a;\nif (sum < subtotal)\n    sum = 0;\nreturn total;", "typed in each");
+        check(b->cursors() == 3 && !b->completing(), "they stay, and no list opens");
+        QTest::keyClick(b, Qt::Key_Z, Qt::ControlModifier);
+        is(code, "one step back takes the whole word away");
+        check(b->cursors() == 3, "and the cursors are kept");
+        QTest::keyClick(b, Qt::Key_Y, Qt::ControlModifier);
+        is("int sum = a;\nif (sum < subtotal)\n    sum = 0;\nreturn total;", "and one forward");
+        QTest::keyClick(b, Qt::Key_Escape);
+        check(b->cursors() == 1 && b->textCursor().blockNumber() == 0 && win.posButton->text().startsWith("Ln 1"), "Esc keeps the first");
+
+        text(code);
+        at(6);
+        run("Select Every Occurrence");
+        check(b->cursors() == 4, "every place at once");
+        run("Select Next Occurrence");
+        check(b->cursors() == 4 && win.statusBar()->currentMessage().contains("Every place"), "none left");
+        QTest::keyClick(b, Qt::Key_Delete);
+        QTest::keyClick(b, '(');
+        is("int () = a;\nif (() < subtotal)\n    () = 0;\nreturn ();", "a bracket closes itself in each");
+        QTest::keyClick(b, Qt::Key_Backspace);
+        is("int  = a;\nif ( < subtotal)\n     = 0;\nreturn ;", "and goes with it");
+        QTest::keyClick(b, Qt::Key_Left);
+        QTest::keyClick(b, 'x');
+        is("intx  = a;\nif x( < subtotal)\n   x  = 0;\nreturnx ;", "the arrows move them all");
+        QTest::keyClick(b, Qt::Key_Home);
+        QTest::keyClick(b, Qt::Key_End);
+        QTest::keyClick(b, '!');
+        is("intx  = a;!\nif x( < subtotal)!\n   x  = 0;!\nreturnx ;!", "Home and End too");
+        QTest::keyClick(b, Qt::Key_Left, Qt::ShiftModifier);
+        check(b->textCursor().selectedText() == "!" && b->more.first().selectedText() == "!", "with Shift they select");
+        QTest::keyClick(b, Qt::Key_Return);
+        is("intx  = a;\n\nif x( < subtotal)\n\n   x  = 0;\n   \nreturnx ;\n", "Enter keeps each line's own indentation");
+
+        text("red\ngreen\nblue\n\nwhite");
+        at(1);
+        for (int i = 0; i < 4; ++i) run("Add Cursor Below");
+        check(b->cursors() == 5 && b->more[2].positionInBlock() == 0 && b->more[3].positionInBlock() == 1, "down the lines, an empty one has its start");
+        run("Add Cursor Below");
+        check(b->cursors() == 5, "no line below the last");
+        QTest::keyClick(b, Qt::Key_Home);
+        QTest::keyClick(b, Qt::Key_Tab);
+        is("    red\n    green\n    blue\n    \n    white", "Tab in each");
+        QTest::keyClick(b, Qt::Key_Backspace);
+        is("red\ngreen\nblue\n\nwhite", "and one Backspace takes the step back");
+        run("Toggle Comment");
+        is("// red\n// green\n// blue\n\n// white", "a comment on each line");
+        run("Toggle Comment");
+        QTest::keyClick(b, Qt::Key_Home);
+        QTest::keyClick(b, Qt::Key_End, Qt::ShiftModifier);
+        run("Upper Case");
+        is("RED\nGREEN\nBLUE\n\nWHITE", "capitals in each");
+        run("Copy");
+        check(QApplication::clipboard()->text() == "RED\nGREEN\nBLUE\n\nWHITE", "copied line by line");
+        QTest::keyClick(b, Qt::Key_X, Qt::ControlModifier);
+        is("\n\n\n\n", "cut from each");
+        run("Paste");
+        is("RED\nGREEN\nBLUE\n\nWHITE", "and each gets its own back");
+        QApplication::clipboard()->setText("-");
+        QTest::keyClick(b, Qt::Key_Home);
+        run("Paste");
+        is("-RED\n-GREEN\n-BLUE\n-\n-WHITE", "one text goes to every place");
+        QInputMethodEvent dead;
+        dead.setCommitString("ż");
+        QApplication::sendEvent(b, &dead);
+        is("-żRED\n-żGREEN\n-żBLUE\n-ż\n-żWHITE", "a letter from a dead key as well");
+
+        text("ab ab");
+        at(0);
+        const auto click = [&](int p, Qt::KeyboardModifiers m) { QTextCursor c(b->document()); c.setPosition(p); QTest::mouseClick(b->viewport(), Qt::LeftButton, m, b->cursorRect(c).center()); };
+        click(3, Qt::AltModifier);
+        check(b->cursors() == 2 && b->more[0].position() == 3 && b->textCursor().position() == 0, "Alt+click adds one");
+        QTest::keyClick(b, 'x');
+        is("xab xab", "both type");
+        click(5, Qt::AltModifier);
+        check(b->cursors() == 1, "Alt+click on it takes it away");
+        click(3, Qt::AltModifier);
+        click(6, Qt::NoModifier);
+        check(b->cursors() == 1 && b->textCursor().position() == 6, "a plain click leaves one");
+        text("ab");
+        at(0);
+        b->toggleCursor([&] { QTextCursor c(b->document()); c.setPosition(2); return c; }());
+        QTest::keyClick(b, Qt::Key_End);
+        check(b->cursors() == 1, "two that meet are one");
+        QTest::keyClick(b, 'c');
+        is("abc", "and type once");
+        text("same line same");
+        at(0);
+        run("Select Every Occurrence");
+        run("Toggle Comment");
+        is("// same line same", "a line with two cursors gets it once");
+        QTest::keyClick(b, Qt::Key_Escape);
+
+        QString lots;
+        for (int i = 0; i < 3000; ++i) lots += "word here\n";
+        text(lots);
+        at(1);
+        QElapsedTimer clock;
+        clock.start();
+        run("Select Every Occurrence");
+        check(b->cursors() == Buffer::most && win.statusBar()->currentMessage().contains("2000"), "a limit, and it is told");
+        QTest::keyClicks(b, "abc");
+        check(b->toPlainText().count("abc here") == Buffer::most, "typed in two thousand places");
+        fprintf(stderr, "2000 cursors, three letters: %lld ms\n", static_cast<long long>(clock.elapsed()));
+        check(clock.elapsed() < 5000, "in good time");
+        win.viAction->setChecked(true);
+        check(b->cursors() == 1, "Vi has one");
+        run("Add Cursor Below");
+        check(b->cursors() == 1 && win.statusBar()->currentMessage().contains("Vi"), "and says so");
+        win.viAction->setChecked(false);
+        b->document()->setModified(false);
+    }
+
     // ---- what a project's .editorconfig says ---------------------------------------------------------------------------
     static void projectRules(const QTemporaryDir &tmp) {
         const auto dir = QFileInfo(tmp.path()).canonicalFilePath() + "/ruled";
@@ -1443,6 +1579,7 @@ int main(int argc, char **argv) {
         qputenv("GIT_CONFIG_COUNT", "1");             // no name guessed from the machine
         qputenv("GIT_CONFIG_KEY_0", "user.useConfigOnly");
         qputenv("GIT_CONFIG_VALUE_0", "true");
+        IntegrationTest::manyCursors();
         IntegrationTest::projectRules(tmp);
         IntegrationTest::folderReplace(tmp);
         IntegrationTest::committing(tmp);

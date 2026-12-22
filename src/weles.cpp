@@ -821,6 +821,9 @@ class Weles : public QMainWindow {
         }
         return said;
     }
+    void onMany(const std::function<void(Buffer *)> &f) {
+        onBuffer([&](Buffer *b) { b->viKeys ? message("Vi mode has one cursor") : f(b); });
+    }
     void toggleLineEnds() {
         onBuffer([this](Buffer *b) {
             if (const auto p = b->project.crlf; p && *p == b->crlf)
@@ -1517,7 +1520,9 @@ class Weles : public QMainWindow {
         auto pos = QString("Ln %1, Col %2").arg(c.blockNumber() + 1).arg(c.positionInBlock() + 1);
         if (c.hasSelection())
             pos += QString("  (%1 selected)").arg(c.selectionEnd() - c.selectionStart());
-        posButton->setText(pos);
+        const int many = b->cursors();
+        posButton->setText(many > 1 ? QString("%1 cursors").arg(many) : pos);
+        posButton->setToolTip(many > 1 ? "Esc keeps the first one" : "Go to line (" + keyOf("Go to Line…") + ")");
         indentButton->setText(b->useTabs ? QString("Tabs") : QString("Spaces: %1").arg(b->indentWidth));
         const auto from = b->project.files.isEmpty() ? QString() : "\nSet by " + QDir::toNativeSeparators(b->project.files.first());
         indentButton->setToolTip("Indentation — click to change" + (b->project.indents() ? from : QString()));
@@ -5215,7 +5220,7 @@ class Weles : public QMainWindow {
     void attachVi(Buffer *b) {
         auto vi = new Vi(b);
         b->setProperty("weles-vi", QVariant::fromValue<QObject *>(vi));
-        vi->setEnabled(viAction->isChecked());
+        vi->setEnabled(b->viKeys = viAction->isChecked());
         vi->modeChanged = [this, b] { if (b == current()) updateViStatus(); };
         vi->dismissSuggestions = [this,b] {
             b->autoComplete.stop();
@@ -5478,8 +5483,23 @@ class Weles : public QMainWindow {
         // Selection
         command("Selection", "Select All", {K::SelectAll}, [this] { onBuffer([](Buffer *b) { b->selectAll(); }); });
         command("Selection", "Select Line", {K("Ctrl+L")}, [this] { onBuffer([](Buffer *b) { b->selectLine(); }); });
-        command("Selection", "Select Next Occurrence", {K("Ctrl+D")},
-                [this] { onBuffer([](Buffer *b) { b->selectNextOccurrence(); }); });
+        command("Selection", "Select Next Occurrence", {K("Ctrl+D")}, [this] {
+            onBuffer([this](Buffer *b) {
+                if (b->viKeys) return b->selectNextOccurrence();
+                const int had = b->cursors();
+                if (!b->addNextPlace()) message(had > 1 ? "Every place has a cursor" : "No other place with this text");
+            });
+        });
+        command("Selection", "Select Every Occurrence", {K("Ctrl+Shift+L")}, [this] {
+            onMany([this](Buffer *b) {
+                b->addEveryPlace();
+                if (b->cursors() == 1) message("No other place with this text");
+                else if (b->cursors() >= Buffer::most) message(QString("The first %1 places").arg(Buffer::most));
+            });
+        });
+        command("Selection", "Add Cursor Below", {K("Ctrl+Alt+Down")}, [this] { onMany([](Buffer *b) { b->addOnLine(1); }); });
+        command("Selection", "Add Cursor Above", {K("Ctrl+Alt+Up")}, [this] { onMany([](Buffer *b) { b->addOnLine(-1); }); });
+        command("Selection", "Back to One Cursor", {}, [this] { onBuffer([](Buffer *b) { b->oneCursor(); }); });
         menus["Selection"]->addSeparator();
         command("Selection", "Move Line Up", {K("Alt+Up")}, [this] { onBuffer([](Buffer *b) { b->moveLines(-1); }); });
         command("Selection", "Move Line Down", {K("Alt+Down")}, [this] { onBuffer([](Buffer *b) { b->moveLines(1); }); });
@@ -5640,7 +5660,10 @@ class Weles : public QMainWindow {
         viAction = toggle("Settings", "Vi Mode", {K("Ctrl+K, Ctrl+V")}, settings.value("vi", false).toBool(), [this](bool on) {
             settings.setValue("vi", on);
             for (auto b : buffers())
-                if (auto vi = viOf(b)) vi->setEnabled(on);
+                if (auto vi = viOf(b)) {
+                    b->oneCursor();
+                    vi->setEnabled(b->viKeys = on);
+                }
             updateViStatus();
             message(on ? "Vi mode on · i inserts, Esc returns to normal, : runs a command" : "Vi mode off");
             if (center->currentWidget() == welcome) welcome->refresh();
@@ -5959,7 +5982,6 @@ class Weles : public QMainWindow {
         langButton->setToolTip("Language mode — click to change");
         indentButton->setToolTip("Indentation — click to change");
         eolButton->setToolTip("Line endings — click to toggle LF/CRLF");
-        posButton->setToolTip("Go to line (Ctrl+G)");
         connect(diagButton, &QToolButton::clicked, this, [this] { showPanel(0); });
         connect(styleButton, &QToolButton::clicked, this, [this] { current() && current()->notes.size() ? showPanel(0) : pickConvention(); });
         connect(langButton, &QToolButton::clicked, this, [this] { pickLanguage(); });
@@ -6077,6 +6099,11 @@ public:
             b->markUnsaved();
             if (!changed) recovery.forget(b);
         });
+        b->cursorsChanged = [this, b] {
+            if (b != current()) return;
+            refresh();
+            if (b->cursors() == 2) message("Esc keeps the first cursor");
+        };
         b->unsavedChanged = [this, b] { if (b == current()) showUnsaved(); };
         connect(b, &Buffer::cursorPositionChanged, this, [this, b] {
             if (b == current())
